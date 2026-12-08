@@ -21,7 +21,7 @@ public class ComprobElecGrandeServiceImpl implements ComprobElecGrandeService {
 
     @Override
     public ComprobElecGrande porCco(BigInteger id) {
-        return repository.findByCco_codigo(id);
+        return repository.findById(id).orElse(null);
     }
 
     @Override

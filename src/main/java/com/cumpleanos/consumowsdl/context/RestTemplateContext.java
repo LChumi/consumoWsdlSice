@@ -1,8 +1,10 @@
 package com.cumpleanos.consumowsdl.context;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
+import org.springframework.http.client.SimpleClientHttpRequestFactory;
 import org.springframework.http.converter.HttpMessageConverter;
 import org.springframework.http.converter.StringHttpMessageConverter;
 import org.springframework.http.converter.json.MappingJackson2HttpMessageConverter;
@@ -15,27 +17,27 @@ import java.util.List;
 @Configuration
 public class RestTemplateContext {
 
+    @Value("${firma.connect-timeout-ms:10000}")
+    private int connectTimeout;
+
+    @Value("${firma.read-timeout-ms:90000}")
+    private int readTimeout;
+
     @Bean
     public RestTemplate restTemplate() {
-        RestTemplate restTemplate = new RestTemplate();
+        SimpleClientHttpRequestFactory factory = new SimpleClientHttpRequestFactory();
+        factory.setConnectTimeout(connectTimeout);
+        factory.setReadTimeout(readTimeout);
 
-        // Crear una lista de convertidores de mensaje
+        RestTemplate restTemplate = new RestTemplate(factory);
+
         List<HttpMessageConverter<?>> messageConverters = new ArrayList<>();
-
-        // Convertidor para cadenas en UTF-8
-        StringHttpMessageConverter stringConverter = new StringHttpMessageConverter(StandardCharsets.UTF_8);
-        messageConverters.add(stringConverter);
-
-        // Convertidor para JSON
+        messageConverters.add(new StringHttpMessageConverter(StandardCharsets.UTF_8));
         MappingJackson2HttpMessageConverter jsonConverter = new MappingJackson2HttpMessageConverter();
         jsonConverter.setObjectMapper(new ObjectMapper());
         messageConverters.add(jsonConverter);
-
-        // Configurar los convertidores en RestTemplate
         restTemplate.setMessageConverters(messageConverters);
 
         return restTemplate;
     }
-
-
 }

@@ -10,16 +10,22 @@ import com.cumpleanos.consumowsdl.services.SpringConsumoService;
 import com.cumpleanos.consumowsdl.services.XmlFacService;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
 
+import javax.annotation.PostConstruct;
 import javax.annotation.PreDestroy;
 import java.math.BigInteger;
+import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.List;
-import java.util.concurrent.ExecutionException;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
-import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.stream.Collectors;
 
 @Component
 @RequiredArgsConstructor
@@ -32,77 +38,88 @@ public class AutomatizacionFacElectronica {
     private final XmlFacService xmlFacService;
     private final SpringConsumoService consumoService;
 
+    @Value("${facturacion.hilos:4}")
+    private int hilos;
+
+    private ExecutorService pool;
     private volatile boolean shuttingDown = false;
 
-    @Scheduled(cron = "${cron.expression.30min}")
+    @PostConstruct
+    void init() {
+        pool = Executors.newFixedThreadPool(hilos);
+    }
+
+    @Scheduled(cron = "${cron.expression.15min}")
     public void gestionFactura() {
-        if (shuttingDown) {
-            log.warn("Aplicacion detenida, omitiendo ejecucion del scheduler");
-            return;
-        }
+        if (shuttingDown) return;
 
-        log.info("======================= Iniciando procesos Envio Facturacion Electronica =====================");
         long inicio = System.currentTimeMillis();
-
         try {
-            List<ComprobElecGrande> comprobantes = comprobanteService.listar();
-            int total = comprobantes.size();
-
+            List<ComprobElecGrande> comprobantes = new ArrayList<>(comprobanteService.listar());
             if (comprobantes.isEmpty()) {
                 log.info("No hay comprobantes pendientes.");
                 return;
             }
 
-            log.info("Comprobantes a procesar: {}", total);
-            int procesados = 0, errores = 0;
+            // Primero los nunca intentados (más antiguos primero), al final los que ya fallaron
+            comprobantes.sort(Comparator
+                    .comparing(this::tieneError)
+                    .thenComparing(ComprobElecGrande::getCco_fecha));
 
-            for (ComprobElecGrande c : comprobantes) {
-                if (shuttingDown || Thread.currentThread().isInterrupted()) {
-                    log.warn("Proceso interrumpido en comprobantes {} de {}", procesados + 1, total);
-                    break;
-                }
+            int total = comprobantes.size();
+            log.info("Comprobantes a procesar: {} | hilos: {}", total, hilos);
 
-                log.info("[{}/{}] Procesando: {} | cco: {} | empresa {}", procesados +1 , total, c.getXmlf_comprobante(), c.getCco_codigo(), c.getXmlf_empresa());
+            AtomicInteger ok = new AtomicInteger();
+            AtomicInteger errores = new AtomicInteger();
 
-                boolean ok = procesarComprobante(c);
-                if (ok) procesados++; else errores++;
-            }
+            List<CompletableFuture<Void>> tareas = comprobantes.stream()
+                    .map(c -> CompletableFuture.runAsync(() -> {
+                        if (shuttingDown) return;
+                        if (procesarComprobante(c)) ok.incrementAndGet();
+                        else errores.incrementAndGet();
+                    }, pool))
+                    .toList();
 
-            long duracion = System.currentTimeMillis() - inicio;
-            log.info("========== Proceso finalizado | OK: {} | Errores: {} | Tiempo: {}ms ==========",procesados, errores, duracion);
-        } catch (Exception e){
+            CompletableFuture.allOf(tareas.toArray(new CompletableFuture[0])).join();
+
+            log.info("========== Fin | OK: {} | Errores: {} | Total: {} | Tiempo: {}ms ==========",
+                    ok.get(), errores.get(), total, System.currentTimeMillis() - inicio);
+        } catch (Exception e) {
             log.error("Error general en gestionFactura: {}", e.getMessage(), e);
         }
     }
 
-    /**
-     * Procesa un comprobante individual.
-     * @return true si se procesó sin errores, false en caso contrario
-     */
-    private boolean procesarComprobante(ComprobElecGrande c) {
+    private boolean tieneError(ComprobElecGrande c) {
+        return c.getXmlf_error() != null && !c.getXmlf_error().isBlank();
+    }
+
+    private boolean procesarComprobante(ComprobElecGrande original) {
+        ComprobElecGrande c = original;
         try {
             if (sinXml(c)) {
-                log.info("Sin XML → creando y enviando para cco: {}", c.getCco_codigo());
-                creaXmlEnvia(c);
-            } else {
-                log.info("Con XML → enviando para cco: {}", c.getCco_codigo());
-                String respuesta = enviarXml(c);
-
-                if (validarClaveAcceso(respuesta)) {
-                    log.info("AUTORIZADO: {} | cco: {}", c.getXmlf_comprobante(), c.getCco_codigo());
-                    guardarAutorizacion(c.getCco_codigo(), c.getXmlf_empresa(), respuesta);
-                    guardarAutorizacionXmlFac(c.getCco_codigo(), c.getXmlf_empresa(), respuesta);
-                } else {
-                    log.error("RECHAZADO: {} | cco: {} | respuesta: {}",
-                            c.getXmlf_comprobante(), c.getCco_codigo(), respuesta);
-                    guardarErrorXmlFac(c.getCco_codigo(), c.getXmlf_empresa(), respuesta);
+                oracleRepository.crearXml(c.getXmlf_empresa(), c.getCco_codigo().toString(), c.getXml_tipoComprobante());
+                c = comprobanteService.porCco(c.getCco_codigo());
+                if (c == null || sinXml(c)) {
+                    log.warn("XML no disponible tras crearlo, queda para la próxima corrida → cco: {}", original.getCco_codigo());
+                    return false;
                 }
             }
-            return true;
+
+            String respuesta = enviarXml(c);
+            if (respuesta == null) return false;
+            if (validarClaveAcceso(respuesta)) {
+                guardarAutorizacion(c.getCco_codigo(), c.getXmlf_empresa(), respuesta);
+                guardarAutorizacionXmlFac(c.getCco_codigo(), c.getXmlf_empresa(), respuesta);
+                log.info("AUTORIZADO: {} | cco: {}", c.getXmlf_comprobante(), c.getCco_codigo());
+                return true;
+            }
+
+            log.error("RECHAZADO: {} | cco: {} | respuesta: {}", c.getXmlf_comprobante(), c.getCco_codigo(), respuesta);
+            guardarErrorXmlFac(c.getCco_codigo(), c.getXmlf_empresa(), respuesta);
+            return false;
 
         } catch (Exception e) {
-            log.error("Error procesando cco: {} | empresa: {} | {}",
-                    c.getCco_codigo(), c.getXmlf_empresa(), e.getMessage(), e);
+            log.error("Error procesando cco: {} | empresa: {} | {}", original.getCco_codigo(), original.getXmlf_empresa(), e.getMessage(), e);
             return false;
         }
     }
@@ -111,39 +128,12 @@ public class AutomatizacionFacElectronica {
         return c.getXmlf_caracter() == null || c.getXmlf_caracter().isBlank();
     }
 
-    private void creaXml(ComprobElecGrande c) {
-        try {
-            log.debug("Creando XML → cco: {} | empresa: {}", c.getCco_codigo(), c.getXmlf_empresa());
-            oracleRepository.crearXml(
-                    c.getXmlf_empresa(),
-                    c.getCco_codigo().toString(),
-                    c.getXml_tipoComprobante()
-            );
-        } catch (Exception e) {
-            log.error("Error al crear XML → cco: {} | empresa: {} | {}",
-                    c.getCco_codigo(), c.getXmlf_empresa(), e.getMessage(), e);
-        }
-    }
-
     private String enviarXml(ComprobElecGrande c) {
         try {
             return consumoService.firmarXml(c.getXmlf_caracter(), c.getCli_mail());
         } catch (Exception e) {
-            log.error("Error al enviar XML → cco: {} | empresa: {} | {}",
-                    c.getCco_codigo(), c.getXmlf_empresa(), e.getMessage(), e);
-            return "Error";
-        }
-    }
-
-    private void creaXmlEnvia(ComprobElecGrande c) {
-        creaXml(c);
-        // Refrescamos el comprobante para obtener el XML recién creado
-        // Si el servicio lo soporta, recarga aquí. Si no, deja el envío para la siguiente ejecución.
-        String caracter = c.getXmlf_caracter();
-        if (caracter != null && !caracter.isBlank()) {
-            enviarXml(c);
-        } else {
-            log.info("XML creado, se enviará en la próxima ejecución → cco: {}", c.getCco_codigo());
+            log.error("Error de comunicación al firmar → cco: {} | {}", c.getCco_codigo(), e.getMessage(), e);
+            return null;
         }
     }
 
@@ -165,7 +155,7 @@ public class AutomatizacionFacElectronica {
                 xmlFacService.actualizarAutorizacion(xml.getXmlfCcoComproba(), auth, xml.getXmlfEmpresa());
             }
         } catch (Exception e) {
-            log.error("Error guardando autorización en XMLFAC → cco: {} | empresa: {} | {}", cco, empresa, e.getMessage(), e);
+            log.error("Error procesando cco: {} | empresa: {} | {}", cco, empresa, e.getMessage(), e);
         }
     }
 
@@ -187,8 +177,14 @@ public class AutomatizacionFacElectronica {
 
     @PreDestroy
     public void onDestroy() {
-        log.info("Shutdown detectado → scheduler detenido limpiamente");
         shuttingDown = true;
+        pool.shutdown();
+        try {
+            if (!pool.awaitTermination(30, TimeUnit.SECONDS)) pool.shutdownNow();
+        } catch (InterruptedException e) {
+            pool.shutdownNow();
+            Thread.currentThread().interrupt();
+        }
+        log.info("Shutdown detectado → scheduler detenido");
     }
-
 }
